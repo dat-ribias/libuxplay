@@ -23,6 +23,74 @@
 #include <gst/gst.h>
 #include <gst/app/gstappsrc.h>
 #include "video_renderer.h"
+#ifndef X_DISPLAY_FIX
+#include <gst/video/navigation.h>
+#include <gst/video/video.h>
+#include <stdio.h>
+#include <stdlib.h>
+/* Dieu khien tu dashboard: chuot/phim tren cua so video duoc ghi ra UXPLAY_INPUT_FILE (main.cpp dat, %TEMP%/<app>.input),
+ * moi dong mot su kien JSON; controller doc va bam vao trang Safari tuong ung qua Web Inspector. Toa do theo khung video
+ * (w,h la kich thuoc khung) de controller tu doi sang toa do trang. */
+static gboolean nav_pressed = FALSE;
+static void nav_write(const char *json) {
+    const char *path = getenv("UXPLAY_INPUT_FILE");
+    if (!path || !*path) return;
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fputs(json, fp); fputc('\n', fp);
+    fclose(fp);
+}
+static void nav_message(GstMessage *message) {
+    if (gst_navigation_message_get_type(message) != GST_NAVIGATION_MESSAGE_EVENT) return;
+    GstEvent *event = NULL;
+    if (!gst_navigation_message_parse_event(message, &event) || !event) return;
+    int w = 0, h = 0;
+    GstElement *sink = GST_ELEMENT(GST_MESSAGE_SRC(message));
+    GstPad *pad = sink ? gst_element_get_static_pad(sink, "sink") : NULL;
+    if (pad) {
+        GstCaps *caps = gst_pad_get_current_caps(pad);
+        if (caps) { GstVideoInfo info; if (gst_video_info_from_caps(&info, caps)) { w = GST_VIDEO_INFO_WIDTH(&info); h = GST_VIDEO_INFO_HEIGHT(&info); } gst_caps_unref(caps); }
+        gst_object_unref(pad);
+    }
+    char line[256];
+    gint button = 0; gdouble x = 0, y = 0, dx = 0, dy = 0; const gchar *key = NULL;
+    switch (gst_navigation_event_get_type(event)) {
+    case GST_NAVIGATION_EVENT_MOUSE_BUTTON_PRESS:
+        if (gst_navigation_event_parse_mouse_button_event(event, &button, &x, &y) && button == 1) {
+            nav_pressed = TRUE;
+            snprintf(line, sizeof line, "{\"t\":\"down\",\"x\":%.1f,\"y\":%.1f,\"w\":%d,\"h\":%d}", x, y, w, h); nav_write(line);
+        }
+        break;
+    case GST_NAVIGATION_EVENT_MOUSE_BUTTON_RELEASE:
+        if (gst_navigation_event_parse_mouse_button_event(event, &button, &x, &y) && button == 1) {
+            nav_pressed = FALSE;
+            snprintf(line, sizeof line, "{\"t\":\"up\",\"x\":%.1f,\"y\":%.1f,\"w\":%d,\"h\":%d}", x, y, w, h); nav_write(line);
+        }
+        break;
+    case GST_NAVIGATION_EVENT_MOUSE_MOVE:
+        if (nav_pressed && gst_navigation_event_parse_mouse_move_event(event, &x, &y)) {
+            snprintf(line, sizeof line, "{\"t\":\"move\",\"x\":%.1f,\"y\":%.1f,\"w\":%d,\"h\":%d}", x, y, w, h); nav_write(line);
+        }
+        break;
+    case GST_NAVIGATION_EVENT_MOUSE_SCROLL:
+        if (gst_navigation_event_parse_mouse_scroll_event(event, &x, &y, &dx, &dy)) {
+            snprintf(line, sizeof line, "{\"t\":\"scroll\",\"x\":%.1f,\"y\":%.1f,\"dx\":%.2f,\"dy\":%.2f,\"w\":%d,\"h\":%d}", x, y, dx, dy, w, h); nav_write(line);
+        }
+        break;
+    case GST_NAVIGATION_EVENT_KEY_PRESS:
+        if (gst_navigation_event_parse_key_event(event, &key) && key) {
+            char safe[64]; size_t n = 0;
+            for (const char *c = key; *c && n < sizeof safe - 2; c++) { if (*c == '"' || *c == '\\') safe[n++] = '\\'; if ((unsigned char) *c >= 0x20) safe[n++] = *c; }
+            safe[n] = 0;
+            snprintf(line, sizeof line, "{\"t\":\"key\",\"key\":\"%s\"}", safe); nav_write(line);
+        }
+        break;
+    default:
+        break;
+    }
+    gst_event_unref(event);
+}
+#endif
 
 #define SECOND_IN_NSECS 1000000000UL
 #define SECOND_IN_MICROSECS 1000000
@@ -1003,6 +1071,11 @@ static gboolean gstreamer_video_pipeline_bus_callback(GstBus *bus, GstMessage *m
                 }
             }
         }
+        break;
+#endif
+#ifndef X_DISPLAY_FIX
+    case GST_MESSAGE_ELEMENT:
+        nav_message(message);
         break;
 #endif
     default:
