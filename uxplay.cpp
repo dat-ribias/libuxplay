@@ -34,6 +34,8 @@
 #include <iterator>
 #include <sys/stat.h>
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <stdarg.h>
 #include <math.h>
 #include <inttypes.h>
@@ -2228,8 +2230,27 @@ extern "C" void export_dacp(void *cls, const char *active_remote, const char *da
     }
 }
 
+// Trang thai cho dashboard (UXPLAY_STATUS_FILE do main.cpp dat): so ket noi va may dang phan chieu.
+static std::string status_client, status_model;
+static void write_status() {
+    const char *path = getenv("UXPLAY_STATUS_FILE");
+    if (!path || !*path) return;
+    std::string esc_client, esc_model;
+    for (char c : status_client) { if (c == '"' || c == '\\') esc_client += '\\'; if ((unsigned char) c >= 0x20) esc_client += c; }
+    for (char c : status_model) { if (c == '"' || c == '\\') esc_model += '\\'; if ((unsigned char) c >= 0x20) esc_model += c; }
+    std::string tmp = std::string(path) + ".tmp";
+    FILE *fp = fopen(tmp.c_str(), "w");
+    if (!fp) return;
+    fprintf(fp, "{\"connections\":%u,\"client\":\"%s\",\"model\":\"%s\",\"at\":%lld}\n", open_connections,
+            open_connections ? esc_client.c_str() : "", open_connections ? esc_model.c_str() : "", (long long) time(NULL));
+    fclose(fp);
+    remove(path);
+    rename(tmp.c_str(), path);
+}
+
 extern "C" void conn_init (void *cls) {
     open_connections++;
+    write_status();
     LOGD("Open connections: %i", open_connections);
     //video_renderer_update_background(1);
 }
@@ -2238,6 +2259,7 @@ extern "C" void conn_destroy (void *cls) {
     //video_renderer_update_background(-1);
     open_connections--;
     LOGD("Open connections: %i", open_connections);
+    write_status();
     if (open_connections == 0) {
         remote_clock_offset = 0;
         if (use_audio) {
@@ -2279,6 +2301,8 @@ extern "C" void conn_reset (void *cls, int reason) {
 
 extern "C" void report_client_request(void *cls, char *deviceid, char * model, char *name, bool * admit) {
     LOGI("connection request from %s (%s) with deviceID = %s\n", name, model, deviceid);
+    status_client = name ? name : ""; status_model = model ? model : "";
+    write_status();
     if (restrict_clients) {
         *admit = check_client(deviceid);
         if (*admit == false) {
