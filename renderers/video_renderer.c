@@ -85,6 +85,14 @@ static void nav_message(GstMessage *message) {
             snprintf(line, sizeof line, "{\"t\":\"key\",\"key\":\"%s\"}", safe); nav_write(line);
         }
         break;
+    case GST_NAVIGATION_EVENT_KEY_RELEASE:   /* nhả phím: dashboard cần biết Shift đã nhả để gõ đúng chữ thường/hoa */
+        if (gst_navigation_event_parse_key_event(event, &key) && key) {
+            char safe[64]; size_t n = 0;
+            for (const char *c = key; *c && n < sizeof safe - 2; c++) { if (*c == '"' || *c == '\\') safe[n++] = '\\'; if ((unsigned char) *c >= 0x20) safe[n++] = *c; }
+            safe[n] = 0;
+            snprintf(line, sizeof line, "{\"t\":\"keyup\",\"key\":\"%s\"}", safe); nav_write(line);
+        }
+        break;
     default:
         break;
     }
