@@ -119,11 +119,35 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+
+    uint64_t last_request;    /* local time (ns) of the latest request on this connection */
 };
 typedef struct raop_conn_s raop_conn_t;
 
+/* a mirroring client sends POST /feedback every 2 seconds: a client silent for longer than this is considered gone */
+#define NOHOLD_CLIENT_ALIVE_NSECS 10000000000ULL
+
 #include "raop_handlers.h"
 #include "http_handlers.h"
+
+/* "nohold" lets a client whose old connection is stale (screen turned off, Wi-Fi lost) connect again.
+ * It must not let a DIFFERENT device take over from a client that is still there: just selecting this
+ * server on another device was enough to drop the current one.
+ * returns true if a client at another address made a request within NOHOLD_CLIENT_ALIVE_NSECS. */
+static bool
+other_client_is_active(raop_conn_t *conn) {
+    raop_conn_t *current = NULL;
+    uint64_t now = raop_ntp_get_local_time();
+    for (int i = 1; (current = (raop_conn_t *) httpd_get_connection_by_type(conn->raop->httpd, CONNECTION_TYPE_RAOP, i)); i++) {
+        if (current->remotelen == conn->remotelen && !memcmp(current->remote, conn->remote, conn->remotelen)) {
+            continue;    /* same device, connecting again */
+        }
+        if (now < current->last_request + NOHOLD_CLIENT_ALIVE_NSECS) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static void *
 conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remote, int remotelen, unsigned int zone_id) {
@@ -194,6 +218,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     raop_t *raop = conn->raop;
     bool hls_request = false;
     logger_log(raop->logger, LOGGER_DEBUG, "conn_request");
+    conn->last_request = raop_ntp_get_local_time();
     bool logger_debug = (logger_get_level(raop->logger) >= LOGGER_DEBUG);
     bool logger_debug_data = (logger_get_level(raop->logger) >= LOGGER_DEBUG_DATA);
 
@@ -272,7 +297,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                 char ipaddr[40] = { '\0' };
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
-                if (httpd_nohold(raop->httpd)) {
+                if (httpd_nohold(raop->httpd) && !other_client_is_active(conn)) {
                     logger_log(raop->logger, LOGGER_INFO, "*****\"nohold\" feature: switch to new connection request from %s", ipaddr);		  
                     httpd_remove_known_connections(raop->httpd);
                     if (raop->callbacks.video_reset) {
@@ -282,6 +307,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
                     logger_log(raop->logger, LOGGER_WARNING, "rejecting new connection request from %s", ipaddr);
                     *response = http_response_create();
                     http_response_init(*response, protocol, 409, "Conflict: Server is connected to another client");
+                    http_response_set_disconnect(*response, 1);
                     goto finish;
                 }
             }
@@ -565,7 +591,8 @@ conn_destroy(void *ptr) {
         raop_ntp_destroy(conn->raop_ntp);
     }
 
-    if (raop->callbacks.video_flush) {
+    /* a refused connection (type still unknown) must not disturb the video of the current client */
+    if (raop->callbacks.video_flush && conn->connection_type != CONNECTION_TYPE_UNKNOWN) {
         raop->callbacks.video_flush(raop->callbacks.cls);
     }
 
